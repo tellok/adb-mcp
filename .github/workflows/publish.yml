@@ -134,13 +134,12 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
             --provenance=false --sbom=false)
           docker buildx build "${common[@]}" --load -t "$local_tag" .
-          cid=$(docker create "$local_tag")
           mkdir -p /tmp/smoke
+          cid=$(docker create "$local_tag")
           docker cp "$cid:/usr/local/bin/adb-mcp" /tmp/smoke/adb-mcp
-          docker cp "$cid:/usr/bin/adb" /tmp/smoke/adb
           docker rm "$cid"
           adb_version=$(printf '%s' "$VERSION" | sed -E 's/_p([^-]+)-r[0-9]+$/p\1/')
-          /tmp/smoke/adb version | grep -Fq "Version $adb_version-"
+          docker run --rm --entrypoint /usr/bin/adb "$local_tag" version | grep -Fq "Version $adb_version-"
           python3 scripts/smoke.py --binary /tmp/smoke/adb-mcp --version "$VERSION"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx build "${common[@]}" \
