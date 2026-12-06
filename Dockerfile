@@ -25,10 +25,6 @@ RUN set -eu; \
     && addgroup -S -g 65532 adbmcp \
     && adduser -S -D -H -u 65532 -G adbmcp -h /data adbmcp \
     && mkdir -p /data && chown 65532:65532 /data
-COPY scripts/fetch-adb.sh /fetch-adb.sh
-RUN set -eu; \
-    sh /fetch-adb.sh "$ADB_VERSION" "$(apk --print-arch)" /out; \
-    rm -f /fetch-adb.sh
 LABEL org.opencontainers.image.source="https://github.com/tellok/adb-mcp" \
       org.opencontainers.image.version="$ADB_VERSION" \
       org.opencontainers.image.licenses="MIT" \
