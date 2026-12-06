@@ -1,6 +1,6 @@
 registry:
   adb:
-    description: "Native Android Debug Bridge. Every adb command and parameter is passed through without filtering; supply a native adb binary at runtime."
+    description: "Native Android Debug Bridge (AOSP static rebuild). Every adb command and parameter is passed through without filtering."
     title: Android Debug Bridge
     type: server
     image: ghcr.io/tellok/adb-mcp:latest

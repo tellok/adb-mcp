@@ -92,7 +92,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./adb-mcp")
     parser.add_argument("--version", default="dev")
+    parser.add_argument("--bundled-adb", default="")
     args = parser.parse_args()
+
+    if args.bundled_adb:
+        with open(os.path.join(os.path.dirname(args.bundled_adb), "source.properties"),
+                  encoding="utf-8") as handle:
+            revision = handle.read().strip()
+        check(revision == "Pkg.Revision=%s" % args.version,
+              "bundled adb revision mismatch: %s" % revision)
+        reported = subprocess.run(
+            [args.bundled_adb, "version"], check=True, capture_output=True, text=True,
+        ).stdout
+        check("Version %s-" % args.version in reported,
+              "bundled adb version mismatch: %s" % reported.strip())
 
     with tempfile.TemporaryDirectory(prefix="adb-mcp-smoke-") as directory:
         help_path = os.path.join(directory, "help.txt")

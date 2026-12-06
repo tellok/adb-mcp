@@ -1,48 +1,102 @@
-name: Publish adb-mcp image
+name: Publish adb-mcp
+
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+  schedule:
+    - cron: '37 14 * * *'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without the leading v, for example 1.0.0'
-        required: true
+        description: 'Exact platform-tools version to build, e.g. 37.0.0. Leave empty for the latest upstream.'
+        required: false
         type: string
+      rebuild:
+        description: 'Rebuild and replace the release of this version.'
+        required: false
+        default: false
+        type: boolean
+
 permissions:
   contents: read
+
 concurrency:
   group: adb-mcp-release
   cancel-in-progress: false
+
 jobs:
   resolve:
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      release_tag: ${{ steps.version.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      aarch64_sha256: ${{ steps.resolve.outputs.aarch64_sha256 }}
+      x86_64_sha256: ${{ steps.resolve.outputs.x86_64_sha256 }}
+      publish: ${{ steps.resolve.outputs.publish }}
     steps:
-      - id: version
+      - name: Resolve upstream adb version and release state
+        id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
+          REBUILD: ${{ inputs.rebuild }}
         run: |
           set -euo pipefail
+          upstream="lzhiyong/android-sdk-tools"
           if [[ -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "Invalid version: $version" >&2; exit 1; }
+            if ! gh api "repos/$upstream/releases/tags/$version" --jq .tag_name >/dev/null 2>&1; then
+              echo "Upstream has no release for $version" >&2; exit 1;
+            fi
+            aarch64_sha256=""
+            x86_64_sha256=""
           else
-            version="${REF_NAME#v}"
+            version=$(gh api "repos/$upstream/releases/latest" --jq '.tag_name')
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "Invalid upstream version: $version" >&2; exit 1; }
+            aarch64_sha256=$(gh api "repos/$upstream/releases/latest" \
+              --jq '.assets[] | select(.name=="android-sdk-tools-static-aarch64.zip") | .digest | sub("^sha256:"; "")')
+            x86_64_sha256=$(gh api "repos/$upstream/releases/latest" \
+              --jq '.assets[] | select(.name=="android-sdk-tools-static-x86_64.zip") | .digest | sub("^sha256:"; "")')
           fi
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -z "$aarch64_sha256" || "$aarch64_sha256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "Invalid aarch64 checksum" >&2; exit 1; }
+          [[ -z "$x86_64_sha256" || "$x86_64_sha256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "Invalid x86_64 checksum" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "aarch64_sha256=$aarch64_sha256" >> "$GITHUB_OUTPUT"
+          echo "x86_64_sha256=$x86_64_sha256" >> "$GITHUB_OUTPUT"
+
+          status=$(curl -sS --retry 3 \
+            -o /tmp/release-status.json -w '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+          case "$status" in
+            200)
+              if [[ "$REBUILD" == "true" ]]; then
+                jq -e '.immutable != true' /tmp/release-status.json >/dev/null
+                echo 'publish=true' >> "$GITHUB_OUTPUT"
+                echo "Manual rebuild of v$version"
+              else
+                echo 'publish=false' >> "$GITHUB_OUTPUT"
+                echo "Already published: v$version"
+              fi ;;
+            404) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected GitHub API status: $status" >&2; exit 1 ;;
+          esac
+
   build:
     needs: resolve
+    if: needs.resolve.outputs.publish == 'true'
     strategy:
       matrix:
         include:
           - arch: amd64
+            upstream_arch: x86_64
             runner: ubuntu-24.04
           - arch: arm64
+            upstream_arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -56,26 +110,33 @@ jobs:
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          UPSTREAM_ARCH: ${{ matrix.upstream_arch }}
+          SHA256: ${{ matrix.upstream_arch == 'aarch64' && needs.resolve.outputs.aarch64_sha256 || needs.resolve.outputs.x86_64_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           local_tag="adb-mcp-smoke:$ARCH"
           docker buildx create --driver docker-container --use --name adbmcp-release-builder
-          common=(--platform "linux/$ARCH" --build-arg "ADB_MCP_VERSION=$VERSION"
+          common=(--platform "linux/$ARCH" --build-arg "ADB_VERSION=$VERSION"
+            --build-arg "ADB_SHA256=$SHA256"
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
             --provenance=false --sbom=false)
           docker buildx build "${common[@]}" --load -t "$local_tag" .
-          container_id=$(docker create "$local_tag")
-          docker cp "$container_id:/usr/local/bin/adb-mcp" /tmp/adb-mcp
-          docker rm "$container_id"
-          python3 scripts/smoke.py --binary /tmp/adb-mcp --version "$VERSION"
+          cid=$(docker create "$local_tag")
+          mkdir -p /tmp/smoke
+          docker cp "$cid:/usr/local/bin/adb-mcp" /tmp/smoke/adb-mcp
+          docker cp "$cid:/usr/local/bin/adb" /tmp/smoke/adb
+          docker rm "$cid"
+          /tmp/smoke/adb version | grep -Fq "Version $VERSION-"
+          python3 scripts/smoke.py --binary /tmp/smoke/adb-mcp --version "$VERSION"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx build "${common[@]}" \
             --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file /tmp/adbmcp-digest.json .
           mkdir -p /tmp/adbmcp-digests
-          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' /tmp/adbmcp-digest.json > "/tmp/adbmcp-digests/$ARCH.txt"
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
+            /tmp/adbmcp-digest.json > "/tmp/adbmcp-digests/$ARCH.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digest-${{ matrix.arch }}
@@ -83,6 +144,7 @@ jobs:
           path: /tmp/adbmcp-digests/${{ matrix.arch }}.txt
           retention-days: 7
           if-no-files-found: error
+
   release:
     needs: [resolve, build]
     runs-on: ubuntu-24.04
@@ -115,11 +177,12 @@ jobs:
           docker buildx imagetools inspect "$image:$RELEASE_TAG" --raw > /tmp/manifest.json
           jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' /tmp/manifest.json
           sed "s@ghcr.io/tellok/adb-mcp:latest@$image:$RELEASE_TAG@" catalog/adb.yaml > /tmp/adb.yaml
-          printf 'Packages the adb-mcp adapter %s. Image: `%s:%s` (linux/amd64 and linux/arm64). Both architectures passed stdio smoke tests against a synthetic native adb stub. The image contains no adb binary, device address, serial, token or screenshot; supply a native adb binary at runtime via ADB_MCP_BIN or PATH.\n' "$VERSION" "$image" "$RELEASE_TAG" > /tmp/release-notes.md
+          printf 'Bundles static adb %s rebuilt from AOSP sources for linux/amd64 and linux/arm64. The arm64 image runs natively on OpenWrt. Both architectures passed native adb and stdio smoke tests. No device serial, address, token or screenshot is included.\n' "$VERSION" > /tmp/release-notes.md
           if gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" /tmp/adb.yaml --clobber
-            gh release edit "$RELEASE_TAG" --title "adb-mcp $RELEASE_TAG" --notes-file /tmp/release-notes.md
-          else
-            gh release create "$RELEASE_TAG" /tmp/adb.yaml --target "$GITHUB_SHA" --title "adb-mcp $RELEASE_TAG" \
+            gh release edit "$RELEASE_TAG" --title "adb-mcp $RELEASE_TAG (adb $VERSION)" \
               --notes-file /tmp/release-notes.md
+          else
+            gh release create "$RELEASE_TAG" /tmp/adb.yaml --target "$GITHUB_SHA" \
+              --title "adb-mcp $RELEASE_TAG (adb $VERSION)" --notes-file /tmp/release-notes.md
           fi

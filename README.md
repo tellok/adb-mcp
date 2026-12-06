@@ -1,8 +1,8 @@
 # adb-mcp
 
-An MCP adapter around the **native `adb` executable**. It exposes every command and parameter that the installed `adb` supports, without an allowlist, denylist, command rewriting or argument filtering.
+An MCP adapter that bundles a static `adb` rebuilt from AOSP sources and exposes every command and parameter that `adb` supports, without an allowlist, denylist, command rewriting or argument filtering.
 
-The adapter does not install, configure or replace an ADB connection. It simply runs the `adb` binary it is given, in the environment it is given.
+The adapter does not configure or replace an ADB connection. It runs the bundled `adb` in the environment it is given. `ADB_MCP_BIN` can override the executable if needed.
 
 ## Tools
 
@@ -23,36 +23,43 @@ Results contain `exit_code`, `stdout`, `stdout_encoding` (`utf-8` or `base64`), 
 
 The generated command tools are discoverability shortcuts derived from `adb help` at runtime. They never narrow what `adb` can do: any command, flag or parameter can always be sent through the `adb` tool, including commands absent from `adb help`.
 
+## Versioning
+
+The release version is the **platform-tools version of the bundled adb**. A release named `v37.0.0` bundles adb 37.0.0; `adb --version` and `adb-mcp --version` report the same number.
+
+The binary comes from [lzhiyong/android-sdk-tools](https://github.com/lzhiyong/android-sdk-tools), which rebuilds AOSP platform-tools as statically linked Linux binaries for both `aarch64` and `x86_64`. Its release tag equals the platform-tools version. Google itself publishes only an x86-64 Linux adb, so this source is what makes a native `linux/arm64` image (for OpenWrt aarch64) possible.
+
+`scripts/fetch-adb.sh <version> <arch> <output-dir> [sha256]` downloads one release asset, optionally verifies the GitHub digest, and checks that the binary's `adb version` output reports the pinned version. No device, serial, address, token or screenshot is involved.
+
 ## Running
 
 Stdio is the default transport:
 
 ```sh
-go build -o adb-mcp .
-./adb-mcp                       # speaks newline-delimited JSON-RPC on stdin/stdout
-./adb-mcp --version
+./adb-mcp                       # newline-delimited JSON-RPC on stdin/stdout
+./adb-mcp --version             # prints the bundled adb version
 ```
 
-The executable to run is selected by `ADB_MCP_BIN`; when unset, `adb` is resolved from `PATH`. No device address, serial or socket path is hardcoded.
+No device address, serial or socket path is hardcoded. `ADB_MCP_BIN` selects an alternative executable; when unset, the bundled `/usr/local/bin/adb` is used in the image.
 
 For Streamable HTTP, use `./adb-mcp --http`. It serves `POST /mcp` and requires `ADB_MCP_HTTP_TOKEN` (at least 32 non-whitespace characters). `ADB_MCP_ALLOWED_ORIGIN` may pin one exact HTTP(S) origin, and `PORT` defaults to 8080. Only one tool call runs at a time; concurrent calls receive HTTP 429.
 
 ## Container image
 
-Image: `ghcr.io/tellok/adb-mcp:<version>` (linux/amd64 and linux/arm64).
+Image: `ghcr.io/tellok/adb-mcp:<version>` (linux/amd64 and linux/arm64). The `linux/arm64` image runs natively on OpenWrt aarch64.
 
-The image **does not bundle `adb`**. Mount a native adb executable into the container and point `ADB_MCP_BIN` at it, or run the stdio binary directly on a host that already has `adb`. This keeps the adapter version independent of platform-tools and avoids baking any device-specific material into an image layer.
-
-Example with a bind mount:
+The image bundles the static adb; no runtime mount or sidecar is required. Environment variables that adb understands (for example `ADB_SERVER_SOCKET` or `ANDROID_SERIAL`) are passed through to the child process. Do not put secret values into image labels, build arguments or release assets.
 
 ```sh
-docker run --rm -i \
-  -v /path/to/native/adb:/usr/local/bin/adb:ro \
-  -e ADB_MCP_BIN=/usr/local/bin/adb \
-  ghcr.io/tellok/adb-mcp:latest
+docker run --rm -i ghcr.io/tellok/adb-mcp:latest
 ```
 
-The same environment variables that the native adb needs (for example `ADB_SERVER_SOCKET` or `ANDROID_SERIAL`) are passed through to the child process. Do not put secret values into image labels, build arguments or release assets.
+## Publishing
+
+- **Daily schedule** checks the latest [android-sdk-tools](https://github.com/lzhiyong/android-sdk-tools) release. If its version has not been published here, the pipeline builds and releases it automatically.
+- **Manual dispatch** can set `version` to build a specific older platform-tools version, and `rebuild: true` to replace an existing release. An unknown upstream version fails fast.
+
+Each release builds native amd64 and arm64 images, verifies the bundled adb reports the target version, runs a stdio smoke test on each native runner, pushes untagged images by digest, creates a multi-arch manifest tagged with the version and `latest`, and attaches `catalog/adb.yaml`. Repository sources, image layers, CI logs and release attachments contain no token, device serial, real internal address or screenshot.
 
 ## Development
 
@@ -61,18 +68,13 @@ go test ./...
 go vet ./...
 go build -o /tmp/adb-mcp .
 python3 scripts/smoke.py --binary /tmp/adb-mcp --version dev
+sh scripts/fetch-adb.sh 37.0.0 aarch64 /tmp/adb-dist <sha256>
 ```
 
 The smoke test uses a synthetic `adb` stub: no real device, serial, address, credential or screenshot is involved.
 
-Pinned versions: Go toolchain in `go.mod`, `golang:1.25-alpine` and `alpine:3.23` in the Dockerfile, and full commit SHAs for all GitHub Actions in the workflows.
-
-## Publishing
-
-Pushing a `vX.Y.Z` tag, or dispatching the workflow with a `version` input, runs the publish pipeline. It builds native amd64 and arm64 images, smoke-tests the packaged adapter binary on each native runner, pushes untagged images by digest, creates a multi-arch manifest tagged with the version and `latest`, and attaches `catalog/adb.yaml` to the GitHub Release.
-
-Repository sources, image layers, CI logs and release attachments contain no token, device serial, real internal address or screenshot.
+Pinned versions: Go toolchain in `go.mod`, `golang:1.25-alpine` / `alpine:3.23` in the Dockerfile, and full commit SHAs for all GitHub Actions in the workflows.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The bundled adb is built from AOSP sources; see the upstream project for its licenses.
