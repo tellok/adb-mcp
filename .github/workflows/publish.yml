@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Exact platform-tools version to build, e.g. 37.0.0. Leave empty for the latest upstream.'
+        description: 'Exact Alpine android-tools-adb pkgver, e.g. 37.0.0_p1-r0. Leave empty for the latest.'
         required: false
         type: string
       rebuild:
@@ -28,11 +28,9 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
-      aarch64_sha256: ${{ steps.resolve.outputs.aarch64_sha256 }}
-      x86_64_sha256: ${{ steps.resolve.outputs.x86_64_sha256 }}
       publish: ${{ steps.resolve.outputs.publish }}
     steps:
-      - name: Resolve upstream adb version and release state
+      - name: Resolve Alpine adb package version and release state
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,33 +38,51 @@ jobs:
           REBUILD: ${{ inputs.rebuild }}
         run: |
           set -euo pipefail
-          upstream="lzhiyong/android-sdk-tools"
+          base="https://dl-cdn.alpinelinux.org/alpine/edge/community"
+          version_re='^[0-9]+\.[0-9]+\.[0-9]+_p[0-9]+-r[0-9]+$'
+
+          for arch in aarch64 x86_64; do
+            curl -fsSL --retry 3 "$base/$arch/APKINDEX.tar.gz" -o "/tmp/APKINDEX-$arch.tar.gz"
+            mkdir -p "/tmp/index-$arch"
+            tar -xzf "/tmp/APKINDEX-$arch.tar.gz" -C "/tmp/index-$arch" APKINDEX
+          done
+          resolve_latest() {
+            awk '
+              BEGIN { RS = ""; FS = "\n" }
+              {
+                p = ""; v = ""
+                for (i = 1; i <= NF; i++) {
+                  if ($i ~ /^P:/) p = substr($i, 3)
+                  if ($i ~ /^V:/) v = substr($i, 3)
+                }
+                if (p == "android-tools-adb") { print v; exit }
+              }
+            ' "$1"
+          }
+
           if [[ -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-              echo "Invalid version: $version" >&2; exit 1; }
-            if ! gh api "repos/$upstream/releases/tags/$version" --jq .tag_name >/dev/null 2>&1; then
-              echo "Upstream has no release for $version" >&2; exit 1;
-            fi
-            aarch64_sha256=""
-            x86_64_sha256=""
+            [[ "$version" =~ $version_re ]] || {
+              echo "Invalid version: $version (expected X.Y.Z_pN-rN)" >&2; exit 1; }
+            # Alpine does not archive old packages; fail fast if unavailable.
+            for arch in aarch64 x86_64; do
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 \
+                "$base/$arch/android-tools-adb-$version.apk")
+              [[ "$code" == 200 ]] || {
+                echo "android-tools-adb-$version.apk unavailable for $arch (Alpine keeps only current versions)" >&2
+                exit 1; }
+            done
           else
-            version=$(gh api "repos/$upstream/releases/latest" --jq '.tag_name')
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            aarch64_version=$(resolve_latest /tmp/index-aarch64/APKINDEX)
+            x86_64_version=$(resolve_latest /tmp/index-x86_64/APKINDEX)
+            [[ -n "$aarch64_version" && "$aarch64_version" == "$x86_64_version" ]] || {
+              echo "Alpine aarch64/x86_64 adb versions differ or are missing" >&2; exit 1; }
+            version="$aarch64_version"
+            [[ "$version" =~ $version_re ]] || {
               echo "Invalid upstream version: $version" >&2; exit 1; }
-            aarch64_sha256=$(gh api "repos/$upstream/releases/latest" \
-              --jq '.assets[] | select(.name=="android-sdk-tools-static-aarch64.zip") | .digest | sub("^sha256:"; "")')
-            x86_64_sha256=$(gh api "repos/$upstream/releases/latest" \
-              --jq '.assets[] | select(.name=="android-sdk-tools-static-x86_64.zip") | .digest | sub("^sha256:"; "")')
           fi
-          [[ -z "$aarch64_sha256" || "$aarch64_sha256" =~ ^[0-9a-f]{64}$ ]] || {
-            echo "Invalid aarch64 checksum" >&2; exit 1; }
-          [[ -z "$x86_64_sha256" || "$x86_64_sha256" =~ ^[0-9a-f]{64}$ ]] || {
-            echo "Invalid x86_64 checksum" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
-          echo "aarch64_sha256=$aarch64_sha256" >> "$GITHUB_OUTPUT"
-          echo "x86_64_sha256=$x86_64_sha256" >> "$GITHUB_OUTPUT"
 
           status=$(curl -sS --retry 3 \
             -o /tmp/release-status.json -w '%{http_code}' \
@@ -93,10 +109,8 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            upstream_arch: x86_64
             runner: ubuntu-24.04
           - arch: arm64
-            upstream_arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -110,8 +124,6 @@ jobs:
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
           ARCH: ${{ matrix.arch }}
-          UPSTREAM_ARCH: ${{ matrix.upstream_arch }}
-          SHA256: ${{ matrix.upstream_arch == 'aarch64' && needs.resolve.outputs.aarch64_sha256 || needs.resolve.outputs.x86_64_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -119,16 +131,16 @@ jobs:
           local_tag="adb-mcp-smoke:$ARCH"
           docker buildx create --driver docker-container --use --name adbmcp-release-builder
           common=(--platform "linux/$ARCH" --build-arg "ADB_VERSION=$VERSION"
-            --build-arg "ADB_SHA256=$SHA256"
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
             --provenance=false --sbom=false)
           docker buildx build "${common[@]}" --load -t "$local_tag" .
           cid=$(docker create "$local_tag")
           mkdir -p /tmp/smoke
           docker cp "$cid:/usr/local/bin/adb-mcp" /tmp/smoke/adb-mcp
-          docker cp "$cid:/usr/local/bin/adb" /tmp/smoke/adb
+          docker cp "$cid:/usr/bin/adb" /tmp/smoke/adb
           docker rm "$cid"
-          /tmp/smoke/adb version | grep -Fq "Version $VERSION-"
+          adb_version=$(printf '%s' "$VERSION" | sed -E 's/_p([^-]+)-r[0-9]+$/p\1/')
+          /tmp/smoke/adb version | grep -Fq "Version $adb_version-"
           python3 scripts/smoke.py --binary /tmp/smoke/adb-mcp --version "$VERSION"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx build "${common[@]}" \
@@ -177,7 +189,7 @@ jobs:
           docker buildx imagetools inspect "$image:$RELEASE_TAG" --raw > /tmp/manifest.json
           jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' /tmp/manifest.json
           sed "s@ghcr.io/tellok/adb-mcp:latest@$image:$RELEASE_TAG@" catalog/adb.yaml > /tmp/adb.yaml
-          printf 'Bundles static adb %s rebuilt from AOSP sources for linux/amd64 and linux/arm64. The arm64 image runs natively on OpenWrt. Both architectures passed native adb and stdio smoke tests. No device serial, address, token or screenshot is included.\n' "$VERSION" > /tmp/release-notes.md
+          printf 'Bundles Alpine-signed adb %s for linux/amd64 and linux/arm64. The arm64 image runs natively on OpenWrt. Both architectures passed adb version and stdio smoke tests. No device serial, address, token or screenshot is included.\n' "$VERSION" > /tmp/release-notes.md
           if gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" /tmp/adb.yaml --clobber
             gh release edit "$RELEASE_TAG" --title "adb-mcp $RELEASE_TAG (adb $VERSION)" \

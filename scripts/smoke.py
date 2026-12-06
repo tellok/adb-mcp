@@ -96,16 +96,16 @@ def main():
     args = parser.parse_args()
 
     if args.bundled_adb:
-        with open(os.path.join(os.path.dirname(args.bundled_adb), "source.properties"),
-                  encoding="utf-8") as handle:
-            revision = handle.read().strip()
-        check(revision == "Pkg.Revision=%s" % args.version,
-              "bundled adb revision mismatch: %s" % revision)
+        # Alpine pkgver X.Y.Z_pN-rN maps to the adb version string X.Y.ZpN.
+        import re
+        match = re.fullmatch(r"(\d+\.\d+\.\d+)_p(\d+)-r\d+", args.version)
+        adb_version = "%sp%s" % (match.group(1), match.group(2)) if match else args.version
         reported = subprocess.run(
             [args.bundled_adb, "version"], check=True, capture_output=True, text=True,
         ).stdout
-        check("Version %s-" % args.version in reported,
-              "bundled adb version mismatch: %s" % reported.strip())
+        check("Version %s-" % adb_version in reported,
+              "bundled adb version mismatch: %s (expected %s from %s)" % (
+                  reported.strip(), adb_version, args.version))
 
     with tempfile.TemporaryDirectory(prefix="adb-mcp-smoke-") as directory:
         help_path = os.path.join(directory, "help.txt")

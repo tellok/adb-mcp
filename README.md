@@ -25,11 +25,11 @@ The generated command tools are discoverability shortcuts derived from `adb help
 
 ## Versioning
 
-The release version is the **platform-tools version of the bundled adb**. A release named `v37.0.0` bundles adb 37.0.0; `adb --version` and `adb-mcp --version` report the same number.
+The release version is the exact **Alpine `android-tools-adb` package version** of the bundled adb, for example `37.0.0_p1-r0`. A release named `v37.0.0_p1-r0` bundles that package; `adb-mcp --version` reports `37.0.0_p1-r0`. The binary's own `adb version` reports `37.0.0p1-...` — the `_p1-r0` suffix is Alpine packaging metadata: `37.0.0` is the upstream platform-tools version, `_p1` is Alpine's patch set, and `-r0` is the packaging recipe revision.
 
-The binary comes from [lzhiyong/android-sdk-tools](https://github.com/lzhiyong/android-sdk-tools), which rebuilds AOSP platform-tools as statically linked Linux binaries for both `aarch64` and `x86_64`. Its release tag equals the platform-tools version. Google itself publishes only an x86-64 Linux adb, so this source is what makes a native `linux/arm64` image (for OpenWrt aarch64) possible.
+The package comes from the official [Alpine Linux edge community repository](https://pkgs.alpinelinux.org/packages?name=android-tools-adb&branch=edge). `apk add` verifies the package signature against Alpine's official signing key. Google itself publishes only an x86-64 Linux adb, so the Alpine package is what makes a native `linux/arm64` image (for OpenWrt aarch64) possible with a distribution-signed binary.
 
-`scripts/fetch-adb.sh <version> <arch> <output-dir> [sha256]` downloads one release asset, optionally verifies the GitHub digest, and checks that the binary's `adb version` output reports the pinned version. No device, serial, address, token or screenshot is involved.
+`scripts/fetch-adb.sh <version> <arch> <output-dir>` checks that the installed adb reports the version derived from the pinned pkgver. No device, serial, address, token or screenshot is involved.
 
 ## Running
 
@@ -56,8 +56,8 @@ docker run --rm -i ghcr.io/tellok/adb-mcp:latest
 
 ## Publishing
 
-- **Daily schedule** checks the latest [android-sdk-tools](https://github.com/lzhiyong/android-sdk-tools) release. If its version has not been published here, the pipeline builds and releases it automatically.
-- **Manual dispatch** can set `version` to build a specific older platform-tools version, and `rebuild: true` to replace an existing release. An unknown upstream version fails fast.
+- **Daily schedule** checks the latest `android-tools-adb` version in the Alpine edge repositories (aarch64 and x86_64 must agree). If that version has not been published here, the pipeline builds and releases it automatically.
+- **Manual dispatch** can set `version` to an exact Alpine pkgver (e.g. `37.0.0_p1-r0`) and `rebuild: true` to replace an existing release. Alpine does not archive old packages, so an older version whose `.apk` is no longer on the CDN fails fast.
 
 Each release builds native amd64 and arm64 images, verifies the bundled adb reports the target version, runs a stdio smoke test on each native runner, pushes untagged images by digest, creates a multi-arch manifest tagged with the version and `latest`, and attaches `catalog/adb.yaml`. Repository sources, image layers, CI logs and release attachments contain no token, device serial, real internal address or screenshot.
 
@@ -68,12 +68,12 @@ go test ./...
 go vet ./...
 go build -o /tmp/adb-mcp .
 python3 scripts/smoke.py --binary /tmp/adb-mcp --version dev
-sh scripts/fetch-adb.sh 37.0.0 aarch64 /tmp/adb-dist <sha256>
+sh scripts/fetch-adb.sh 37.0.0_p1-r0 aarch64 /tmp/adb-dist
 ```
 
 The smoke test uses a synthetic `adb` stub: no real device, serial, address, credential or screenshot is involved.
 
-Pinned versions: Go toolchain in `go.mod`, `golang:1.25-alpine` / `alpine:3.23` in the Dockerfile, and full commit SHAs for all GitHub Actions in the workflows.
+Pinned versions: Go toolchain in `go.mod`, `golang:1.25-alpine` in the Dockerfile, the exact `android-tools-adb=<version>` package in `alpine:edge`, and full commit SHAs for all GitHub Actions in the workflows.
 
 ## License
 
