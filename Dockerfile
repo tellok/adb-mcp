@@ -18,7 +18,7 @@ RUN set -eu; \
 FROM alpine:edge
 ARG ADB_VERSION=dev
 RUN set -eu; \
-    printf '%s' "$ADB_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+_p[0-9]+-r[0-9]+$'; \
+    printf '%s' "$ADB_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(_p[0-9]+)?-r[0-9]+$'; \
     printf 'https://dl-cdn.alpinelinux.org/alpine/edge/main\nhttps://dl-cdn.alpinelinux.org/alpine/edge/community\n' \
       > /etc/apk/repositories; \
     apk add --no-cache "android-tools-adb=$ADB_VERSION" ca-certificates \

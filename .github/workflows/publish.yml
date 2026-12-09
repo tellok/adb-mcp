@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Exact Alpine android-tools-adb pkgver, e.g. 37.0.0_p1-r0. Leave empty for the latest.'
+        description: 'Exact Alpine android-tools-adb pkgver, e.g. 37.0.1-r0. Leave empty for the latest.'
         required: false
         type: string
       rebuild:
@@ -14,13 +14,19 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      rebuild:
+        description: Rebuild and replace the release of this version
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: adb-mcp-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   resolve:
@@ -29,6 +35,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       publish: ${{ steps.resolve.outputs.publish }}
+      previous_commit: ${{ steps.resolve.outputs.previous_commit }}
     steps:
       - name: Resolve Alpine adb package version and release state
         id: resolve
@@ -39,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           base="https://dl-cdn.alpinelinux.org/alpine/edge/community"
-          version_re='^[0-9]+\.[0-9]+\.[0-9]+_p[0-9]+-r[0-9]+$'
+          version_re='^[0-9]+\.[0-9]+\.[0-9]+(_p[0-9]+)?-r[0-9]+$'
 
           for arch in aarch64 x86_64; do
             curl -fsSL --retry 3 "$base/$arch/APKINDEX.tar.gz" -o "/tmp/APKINDEX-$arch.tar.gz"
@@ -63,7 +70,7 @@ jobs:
           if [[ -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
             [[ "$version" =~ $version_re ]] || {
-              echo "Invalid version: $version (expected X.Y.Z_pN-rN)" >&2; exit 1; }
+              echo "Invalid version: $version (expected X.Y.Z-rN or X.Y.Z_pN-rN)" >&2; exit 1; }
             # Alpine does not archive old packages; fail fast if unavailable.
             for arch in aarch64 x86_64; do
               code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 \
@@ -82,25 +89,52 @@ jobs:
               echo "Invalid upstream version: $version" >&2; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "release_tag=v$version" >> "$GITHUB_OUTPUT"
+          release_tag="v$version"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
 
           status=$(curl -sS --retry 3 \
             -o /tmp/release-status.json -w '%{http_code}' \
             --header "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$release_tag")
+          previous_commit=
           case "$status" in
             200)
-              if [[ "$REBUILD" == "true" ]]; then
+              publish=false
+              if [[ "$REBUILD" == true ]]; then
                 jq -e '.immutable != true' /tmp/release-status.json >/dev/null
-                echo 'publish=true' >> "$GITHUB_OUTPUT"
-                echo "Manual rebuild of v$version"
-              else
-                echo 'publish=false' >> "$GITHUB_OUTPUT"
-                echo "Already published: v$version"
-              fi ;;
-            404) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+                previous_commit=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" \
+                  --jq '.object | select(.type == "commit") | .sha')
+                [[ "$previous_commit" =~ ^[0-9a-f]{40}$ ]]
+                publish=true
+              fi
+              ;;
+            404) publish=true ;;
             *) echo "Unexpected GitHub API status: $status" >&2; exit 1 ;;
           esac
+
+          # Keep older CI runs from replacing a newer adapter.
+          if [[ "$publish" == true && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            published_ref=$previous_commit
+            if [[ -z "$published_ref" ]]; then
+              published_ref=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq \
+                'first(.[] | select(.draft == false and .prerelease == false) | .tag_name) // empty')
+            fi
+            if [[ -n "$published_ref" ]]; then
+              relationship=$(gh api "repos/$GITHUB_REPOSITORY/compare/$published_ref...$GITHUB_SHA" --jq .status)
+              case "$relationship" in
+                ahead|identical) ;;
+                behind|diverged)
+                  echo "Skipping adapter $GITHUB_SHA ($relationship relative to $published_ref)"
+                  publish=false
+                  ;;
+                *) echo "Unexpected adapter comparison: $relationship" >&2; exit 1 ;;
+              esac
+            fi
+          fi
+          {
+            echo "publish=$publish"
+            echo "previous_commit=$previous_commit"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -131,6 +165,7 @@ jobs:
           local_tag="adb-mcp-smoke:$ARCH"
           docker buildx create --driver docker-container --use --name adbmcp-release-builder
           common=(--platform "linux/$ARCH" --build-arg "ADB_VERSION=$VERSION"
+            --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct)"
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
             --provenance=false --sbom=false)
           docker buildx build "${common[@]}" --load -t "$local_tag" .
@@ -138,8 +173,10 @@ jobs:
           cid=$(docker create "$local_tag")
           docker cp "$cid:/usr/local/bin/adb-mcp" /tmp/smoke/adb-mcp
           docker rm "$cid"
-          adb_version=$(printf '%s' "$VERSION" | sed -E 's/_p([^-]+)-r[0-9]+$/p\1/')
-          docker run --rm --entrypoint /usr/bin/adb "$local_tag" version | grep -Fq "Version $adb_version-"
+          adb_version=${VERSION%-r*}
+          adb_version=${adb_version/_p/p}
+          reported=$(docker run --rm --entrypoint /usr/bin/adb "$local_tag" version | awk '$1 == "Version" {print $2}')
+          [[ "$reported" == "$adb_version" || "$reported" == "$adb_version"-* ]]
           python3 scripts/smoke.py --binary /tmp/smoke/adb-mcp --version "$VERSION"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx build "${common[@]}" \
@@ -148,6 +185,9 @@ jobs:
           mkdir -p /tmp/adbmcp-digests
           jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
             /tmp/adbmcp-digest.json > "/tmp/adbmcp-digests/$ARCH.txt"
+          digest=$(cat "/tmp/adbmcp-digests/$ARCH.txt")
+          published_config=$(docker buildx imagetools inspect "$image@$digest" --raw | jq -er '.config.digest')
+          [[ "$published_config" == "$(docker image inspect "$local_tag" --format '{{.Id}}')" ]]
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digest-${{ matrix.arch }}
@@ -165,6 +205,7 @@ jobs:
     env:
       VERSION: ${{ needs.resolve.outputs.version }}
       RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      PREVIOUS_COMMIT: ${{ needs.resolve.outputs.previous_commit }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -183,13 +224,35 @@ jobs:
           for arch in amd64 arm64; do
             [[ "$(cat "/tmp/published-digests/$arch.txt")" =~ ^sha256:[0-9a-f]{64}$ ]]
           done
+          amd64=$(cat /tmp/published-digests/amd64.txt)
+          arm64=$(cat /tmp/published-digests/arm64.txt)
           docker buildx imagetools create -t "$image:$RELEASE_TAG" -t "$image:$VERSION" -t "$image:latest" \
-            "$image@$(cat /tmp/published-digests/amd64.txt)" "$image@$(cat /tmp/published-digests/arm64.txt)"
-          docker buildx imagetools inspect "$image:$RELEASE_TAG" --raw > /tmp/manifest.json
-          jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' /tmp/manifest.json
-          sed "s@ghcr.io/tellok/adb-mcp:latest@$image:$RELEASE_TAG@" catalog/adb.yaml > /tmp/adb.yaml
-          printf 'Bundles Alpine-signed adb %s for linux/amd64 and linux/arm64. The arm64 image runs natively on OpenWrt. Both architectures passed adb version and stdio smoke tests. No device serial, address, token or screenshot is included.\n' "$VERSION" > /tmp/release-notes.md
-          if gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
+            "$image@$amd64" "$image@$arm64"
+          docker buildx imagetools inspect "$image:$RELEASE_TAG" --format '{{json .Manifest}}' > /tmp/manifest.json
+          jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+            [.manifests[] | select(.platform.os == "linux") | {architecture: .platform.architecture, digest}]
+            | sort_by(.architecture) == [{architecture: "amd64", digest: $amd64}, {architecture: "arm64", digest: $arm64}]
+          ' /tmp/manifest.json
+          digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' /tmp/manifest.json)
+          pinned_image="$image@$digest"
+          for alias in "$VERSION" latest; do
+            [[ "$(docker buildx imagetools inspect "$image:$alias" --format '{{.Manifest.Digest}}')" == "$digest" ]]
+          done
+          sed "s|ghcr.io/tellok/adb-mcp:latest|$pinned_image|" catalog/adb.yaml > /tmp/adb.yaml
+          grep -Fq "$pinned_image" /tmp/adb.yaml
+          {
+            printf 'Bundles Alpine-signed adb %s for linux/amd64 and linux/arm64. Both architectures passed adb version and stdio smoke tests.\n' "$VERSION"
+            printf '\n- Adapter commit %s\n' "$GITHUB_SHA"
+            printf -- '- OCI index %s\n' "$pinned_image"
+            printf -- '- Catalog SHA-256 %s\n' "$(sha256sum /tmp/adb.yaml | cut -d' ' -f1)"
+            printf -- '- [Build run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > /tmp/release-notes.md
+          if [[ -n "$PREVIOUS_COMMIT" ]]; then
+            if [[ "$PREVIOUS_COMMIT" != "$GITHUB_SHA" ]]; then
+              git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+                push --force-with-lease="refs/tags/$RELEASE_TAG:$PREVIOUS_COMMIT" \
+                origin "$GITHUB_SHA:refs/tags/$RELEASE_TAG"
+            fi
             gh release upload "$RELEASE_TAG" /tmp/adb.yaml --clobber
             gh release edit "$RELEASE_TAG" --title "adb-mcp $RELEASE_TAG (adb $VERSION)" \
               --notes-file /tmp/release-notes.md

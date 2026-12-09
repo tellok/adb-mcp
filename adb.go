@@ -285,5 +285,49 @@ func invokeNative(ctx context.Context, bin string, prefix []string, doc *command
 	} else if err != nil && cmd.ProcessState == nil {
 		data["error"] = "Unable to start adb; set ADB_MCP_BIN to a native adb executable"
 	}
-	return toolJSON(data, err != nil)
+	return toolJSON(data, err != nil || (!stdout.overflow && adbConnectFailed(argv, stdout.String())))
+}
+
+// adb sends a connect reply on stdout and can exit 0 even on connection failure.
+func adbConnectFailed(argv []string, output string) bool {
+	for len(argv) > 0 {
+		arg := argv[0]
+		argv = argv[1:]
+		switch arg {
+		case "connect":
+			if len(argv) != 1 {
+				return false
+			}
+			reply := strings.TrimSpace(output)
+			for _, success := range []string{
+				"connected to ", "already connected to ",
+				"Connected to emulator on ports ", "Emulator already registered on port ",
+			} {
+				if strings.HasPrefix(reply, success) {
+					return false
+				}
+			}
+			return reply != ""
+		case "-a", "-d", "-e", "--exit-on-write-error":
+		case "-s", "-t", "-H", "-P", "-L":
+			if len(argv) == 0 {
+				return false
+			}
+			argv = argv[1:]
+		default:
+			if len(arg) <= 2 {
+				return false
+			}
+			switch arg[:2] {
+			case "-H", "-P":
+			case "-s", "-t":
+				if arg[2] < '0' || arg[2] > '9' {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return false
 }

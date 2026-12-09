@@ -25,7 +25,7 @@ The generated command tools are discoverability shortcuts derived from `adb help
 
 ## Versioning
 
-The release version is the exact **Alpine `android-tools-adb` package version** of the bundled adb, for example `37.0.0_p1-r0`. A release named `v37.0.0_p1-r0` bundles that package; `adb-mcp --version` reports `37.0.0_p1-r0`. The binary's own `adb version` reports `37.0.0p1-...` — the `_p1-r0` suffix is Alpine packaging metadata: `37.0.0` is the upstream platform-tools version, `_p1` is Alpine's patch set, and `-r0` is the packaging recipe revision.
+The release version is the exact **Alpine `android-tools-adb` package version** of the bundled adb, for example `37.0.1-r0` or `37.0.0_p1-r0`. The GitHub Release adds the `v` prefix, and `adb-mcp --version` reports the package version. The bundled `adb version` reports the platform-tools version, with a patch suffix for packages such as `37.0.0_p1-r0`.
 
 The package comes from the official [Alpine Linux edge community repository](https://pkgs.alpinelinux.org/packages?name=android-tools-adb&branch=edge). `apk add` verifies the package signature against Alpine's official signing key. Google itself publishes only an x86-64 Linux adb, so the Alpine package is what makes a native `linux/arm64` image (for OpenWrt aarch64) possible with a distribution-signed binary.
 
@@ -57,9 +57,10 @@ docker run --rm -i ghcr.io/tellok/adb-mcp:latest
 ## Publishing
 
 - **Daily schedule** checks the latest `android-tools-adb` version in the Alpine edge repositories (aarch64 and x86_64 must agree). If that version has not been published here, the pipeline builds and releases it automatically.
-- **Manual dispatch** can set `version` to an exact Alpine pkgver (e.g. `37.0.0_p1-r0`) and `rebuild: true` to replace an existing release. Alpine does not archive old packages, so an older version whose `.apk` is no longer on the CDN fails fast.
+- **Push to `main`** runs CI for the adapter changes, then automatically builds, smoke-tests and publishes the Release and images for the current upstream package. An existing Release for the package version is updated.
+- **Manual dispatch** can set `version` to an exact Alpine pkgver and `rebuild: true` to replace an existing release. Alpine keeps the current `.apk` on the CDN.
 
-Each release builds native amd64 and arm64 images, verifies the bundled adb reports the target version, runs a stdio smoke test on each native runner, pushes untagged images by digest, creates a multi-arch manifest tagged with the version and `latest`, and attaches `catalog/adb.yaml`. Repository sources, image layers, CI logs and release attachments contain no token, device serial, real internal address or screenshot.
+Each release builds native amd64 and arm64 images, verifies the bundled adb reports the target version, runs a stdio smoke test on each native runner, pushes untagged images by digest, creates a multi-arch manifest tagged with the version and `latest`, and attaches a `catalog/adb.yaml` pinned to that manifest digest. Repository sources, image layers, CI logs and release attachments contain no token, device serial, real internal address or screenshot.
 
 ## Development
 
@@ -68,7 +69,7 @@ go test ./...
 go vet ./...
 go build -o /tmp/adb-mcp .
 python3 scripts/smoke.py --binary /tmp/adb-mcp --version dev
-sh scripts/fetch-adb.sh 37.0.0_p1-r0 aarch64 /tmp/adb-dist
+sh scripts/fetch-adb.sh 37.0.1-r0 aarch64 /tmp/adb-dist
 ```
 
 The smoke test uses a synthetic `adb` stub: no real device, serial, address, credential or screenshot is involved.

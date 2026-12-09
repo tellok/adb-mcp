@@ -151,6 +151,31 @@ func TestRawToolAcceptsCommandsAbsentFromHelp(t *testing.T) {
 	}
 }
 
+func TestConnectReportsNativeFailureOnExitZero(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "fake-adb")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$ADB_FIXTURE_REPLY\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const failed = "failed to connect to fixture: Connection refused"
+	for _, tc := range []struct {
+		args  []any
+		reply string
+		fail  bool
+	}{
+		{[]any{"connect", "fixture"}, failed, true},
+		{[]any{"-Hhost", "-P", "5037", "connect", "fixture"}, failed, true},
+		{[]any{"connect", "fixture"}, "already connected to fixture", false},
+		{[]any{"shell", "echo", "connect", "fixture"}, failed, false},
+	} {
+		t.Setenv("ADB_FIXTURE_REPLY", tc.reply)
+		result := callRespond(t, bin, rawTool, M{"args": tc.args})
+		data := structured(t, result)
+		if (result["isError"] == true) != tc.fail || data["exit_code"] != 0 || data["stdout"] != tc.reply+"\n" {
+			t.Fatalf("%v returned %+v", tc.args, result)
+		}
+	}
+}
+
 func TestRawToolRejectsUnsupportedFields(t *testing.T) {
 	bin := stubADB(t)
 	result := callRespond(t, bin, rawTool, M{"args": []any{"version"}, "filter": "deny"})

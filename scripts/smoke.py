@@ -96,14 +96,18 @@ def main():
     args = parser.parse_args()
 
     if args.bundled_adb:
-        # Alpine pkgver X.Y.Z_pN-rN maps to the adb version string X.Y.ZpN.
+        # Drop the APK revision and match the optional upstream patch suffix.
         import re
-        match = re.fullmatch(r"(\d+\.\d+\.\d+)_p(\d+)-r\d+", args.version)
-        adb_version = "%sp%s" % (match.group(1), match.group(2)) if match else args.version
+        match = re.fullmatch(r"(\d+\.\d+\.\d+(?:_p\d+)?)-r\d+", args.version)
+        check(match is not None, "invalid Alpine adb package version: %s" % args.version)
+        adb_version = match.group(1).replace("_p", "p")
         reported = subprocess.run(
             [args.bundled_adb, "version"], check=True, capture_output=True, text=True,
         ).stdout
-        check("Version %s-" % adb_version in reported,
+        reported_version = re.search(r"^Version (\S+)", reported, re.MULTILINE)
+        check(reported_version is not None and (
+                  reported_version.group(1) == adb_version
+                  or reported_version.group(1).startswith(adb_version + "-")),
               "bundled adb version mismatch: %s (expected %s from %s)" % (
                   reported.strip(), adb_version, args.version))
 
